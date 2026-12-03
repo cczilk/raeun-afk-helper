@@ -1,229 +1,825 @@
 package com.raeunafk;
 
-import java.awt.Color;
-import java.util.EnumSet;
+import com.google.inject.Provides;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
-import net.runelite.client.config.Alpha;
-import net.runelite.client.config.Config;
-import net.runelite.client.config.ConfigGroup;
-import net.runelite.client.config.ConfigItem;
-import net.runelite.client.config.ConfigSection;
-import net.runelite.client.config.Notification;
-import net.runelite.client.config.Range;
+import java.util.regex.Matcher;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.regex.Pattern;
+import javax.inject.Inject;
+import net.runelite.api.ChatMessageType;
+import net.runelite.api.Client;
+import net.runelite.api.GameState;
+import net.runelite.api.Item;
+import net.runelite.api.MenuAction;
+import net.runelite.api.MenuEntry;
+import net.runelite.api.ObjectComposition;
+import net.runelite.api.Player;
+import net.runelite.api.Skill;
+import net.runelite.api.TileObject;
+import net.runelite.api.WorldView;
+import net.runelite.api.coords.WorldPoint;
+import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.DecorativeObjectDespawned;
+import net.runelite.api.events.DecorativeObjectSpawned;
+import net.runelite.api.events.GameObjectDespawned;
+import net.runelite.api.events.GameObjectSpawned;
+import net.runelite.api.events.GameStateChanged;
+import net.runelite.api.events.GameTick;
+import net.runelite.api.events.GroundObjectDespawned;
+import net.runelite.api.events.GroundObjectSpawned;
+import net.runelite.api.events.ItemContainerChanged;
+import net.runelite.api.events.MenuEntryAdded;
+import net.runelite.api.events.MenuOptionClicked;
+import net.runelite.api.events.StatChanged;
+import net.runelite.api.events.VarbitChanged;
+import net.runelite.api.events.WallObjectDespawned;
+import net.runelite.api.events.WallObjectSpawned;
+import net.runelite.api.gameval.VarbitID;
+import net.runelite.client.Notifier;
+import net.runelite.client.audio.AudioPlayer;
+import net.runelite.client.config.ConfigManager;
+import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.game.ItemManager;
+import net.runelite.client.plugins.Plugin;
+import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.ui.overlay.OverlayManager;
+import net.runelite.client.util.Text;
 
-@ConfigGroup(RaeunAfkConfig.GROUP)
-public interface RaeunAfkConfig extends Config
+@PluginDescriptor(
+	name = "Raeun AFK Helper",
+	description = "Darkens the screen with a countdown during the AFK sections of the Prison of Raeun agility course, plus highlights and a lap tracker",
+	tags = {"agility", "afk", "raeun", "graveyard", "overlay", "timer"}
+)
+public class RaeunAfkPlugin extends Plugin
 {
-	String GROUP = "raeunafk";
+	/** Container id of the player's inventory. */
+	private static final int INVENTORY_CONTAINER_ID = 93;
 
-	enum TextPosition
+	/** Reads a lap time like "1:55.20" out of the "Lap duration" game message. */
+	private static final Pattern LAP_TIME = Pattern.compile("(\\d+):(\\d+)(?:\\.(\\d+))?");
+
+	@Inject
+	private Client client;
+
+	@Inject
+	private RaeunAfkConfig config;
+
+	@Inject
+	private ConfigManager configManager;
+
+	@Inject
+	private OverlayManager overlayManager;
+
+	@Inject
+	private Notifier notifier;
+
+	@Inject
+	private ItemManager itemManager;
+
+	@Inject
+	private ScheduledExecutorService executor;
+
+	@Inject
+	private AudioPlayer audioPlayer;
+
+	@Inject
+	private RaeunAfkOverlay overlay;
+
+	@Inject
+	private RaeunAfkHighlightOverlay highlightOverlay;
+
+	@Inject
+	private RaeunAfkStatsPanel statsPanel;
+
+	// ---- AFK countdown state ---------------------------------------------------------------
+
+	private Section activeSection;
+	private int startTick = -1;
+	private int durationTicks = -1;
+
+	// tick of the last click in the game world, used to hide the overlay for a moment. -1 = none
+	private int lastClickTick = -1;
+
+	// the BUSY state flips a couple of times around logging in, ignore those
+	private boolean wasLoggedOut;
+	private int skipBusy;
+
+	// ---- scene objects ---------------------------------------------------------------------
+
+	private final Set<TileObject> obstacles = new HashSet<>();
+	private final Set<TileObject> chests = new HashSet<>();
+	private final Set<TileObject> stoneObjects = new HashSet<>();
+	private final Set<TileObject> stoneClickboxes = new HashSet<>();
+	private final Map<WorldPoint, Boolean> safeStones = new HashMap<>();
+
+	// ---- lap tracker state -----------------------------------------------------------------
+
+	private int laps;
+	private double lastLapSeconds = -1;
+	private double bestLapSeconds = -1;
+	private long agilityXpGained;
+	private long xpStartMs = -1;
+	private boolean wasInside;
+
+	// rates are only recalculated every few seconds so the panel doesn't flicker
+	private static final long RATE_REFRESH_MS = 10_000;
+	private long ratesUpdatedMs;
+	private long xpPerHour = -1;
+	private long treasurePerHour = -1;
+	private int lastAgilityXp = -1;
+	private int treasureGained;
+	private int lastTreasureCount = -1;
+	private long sessionStartMs = -1;
+
+	@Provides
+	RaeunAfkConfig provideConfig(ConfigManager configManager)
 	{
-		TOP("Top"),
-		CENTER("Center"),
-		BOTTOM("Bottom");
+		return configManager.getConfig(RaeunAfkConfig.class);
+	}
 
-		private final String label;
+	@Override
+	protected void startUp()
+	{
+		overlayManager.add(overlay);
+		overlayManager.add(highlightOverlay);
+		overlayManager.add(statsPanel);
+	}
 
-		TextPosition(String label)
+	@Override
+	protected void shutDown()
+	{
+		overlayManager.remove(overlay);
+		overlayManager.remove(highlightOverlay);
+		overlayManager.remove(statsPanel);
+		clearObjects();
+		reset();
+	}
+
+	// ---- getters used by the overlays ------------------------------------------------------
+
+	Set<TileObject> getObstacles()
+	{
+		return obstacles;
+	}
+
+	Set<TileObject> getChests()
+	{
+		return chests;
+	}
+
+	Set<TileObject> getStoneClickboxes()
+	{
+		return stoneClickboxes;
+	}
+
+	boolean isSafeStone(WorldPoint location)
+	{
+		return safeStones.getOrDefault(location, false);
+	}
+
+	Section getActiveSection()
+	{
+		return activeSection;
+	}
+
+	/** Length of the visible part of the current section, in ticks. */
+	int getVisibleTotalTicks()
+	{
+		return Math.max(1, durationTicks - config.leadTicks());
+	}
+
+	boolean chestOpened()
+	{
+		return client.getVarbitValue(CourseData.CHEST_OPENED_VARBIT) != 0;
+	}
+
+	boolean insidePrison()
+	{
+		Player player = client.getLocalPlayer();
+		if (player == null)
 		{
-			this.label = label;
+			return false;
+		}
+		WorldPoint location = player.getWorldLocation();
+		return location != null && CourseData.REGION_IDS.contains(location.getRegionID());
+	}
+
+	// ---- config ----------------------------------------------------------------------------
+
+	@Subscribe
+	public void onConfigChanged(ConfigChanged event)
+	{
+		if (!RaeunAfkConfig.GROUP.equals(event.getGroup()) || !"resetStats".equals(event.getKey()))
+		{
+			return;
+		}
+		if (config.resetStats())
+		{
+			resetStats();
+			configManager.setConfiguration(RaeunAfkConfig.GROUP, "resetStats", false);
+		}
+	}
+
+	// ---- game state ------------------------------------------------------------------------
+
+	@Subscribe
+	public void onGameStateChanged(GameStateChanged event)
+	{
+		GameState state = event.getGameState();
+		switch (state)
+		{
+			case HOPPING:
+			case LOGIN_SCREEN:
+			case LOGGING_IN:
+				wasLoggedOut = true;
+				break;
+			case LOGGED_IN:
+				if (wasLoggedOut)
+				{
+					skipBusy = 2;
+					wasLoggedOut = false;
+				}
+				break;
+			case LOADING:
+				clearObjects();
+				if (wasLoggedOut)
+				{
+					skipBusy = 2;
+				}
+				break;
+			default:
+				break;
+		}
+		reset();
+	}
+
+	// ---- AFK countdown ---------------------------------------------------------------------
+
+	@Subscribe
+	public void onVarbitChanged(VarbitChanged event)
+	{
+		if (event.getVarbitId() != VarbitID.BUSY)
+		{
+			return;
 		}
 
-		@Override
-		public String toString()
+		if (skipBusy > 0)
 		{
-			return label;
+			skipBusy--;
+			return;
+		}
+
+		// The character is free again: the AFK section is over.
+		if (event.getValue() == 0)
+		{
+			finishSection();
+			return;
+		}
+
+		Player player = client.getLocalPlayer();
+		if (player == null)
+		{
+			return;
+		}
+
+		WorldPoint location = player.getWorldLocation();
+		Section section = location == null ? null : Section.byStartPoint(location);
+
+		if (section == null)
+		{
+			if (config.debugLog() && location != null)
+			{
+				chat("busy started at x=" + location.getX() + " y=" + location.getY() + " (not an AFK start tile)");
+			}
+			return;
+		}
+
+		activeSection = section;
+		startTick = client.getTickCount();
+		durationTicks = section.getTicks();
+		lastClickTick = -1; // a fresh section always shows the overlay straight away
+		startSessionIfNeeded();
+
+		if (config.debugLog())
+		{
+			chat(section.getDisplayName() + " started: " + section.getTicks() + " ticks");
 		}
 	}
 
-	// ---- Overlay & tracker -----------------------------------------------------------------
-
-	@ConfigSection(name = "Overlay & tracker", description = "The dark AFK screen and the lap tracker", position = 0)
-	String overlaySection = "overlaySection";
-
-	@ConfigItem(keyName = "enabled", name = "Enable overlay", description = "Darken the game screen during AFK sections", section = overlaySection, position = 0)
-	default boolean enabled()
+	private void finishSection()
 	{
-		return true;
+		if (activeSection != null)
+		{
+			int elapsed = client.getTickCount() - startTick;
+			// only a section that ran to the end counts, not one cut short by a click
+			if (elapsed >= durationTicks - 2)
+			{
+				notifier.notify(config.sectionEndNotification(), activeSection.getDisplayName() + " complete");
+				if (config.playSound() && config.soundVolume() > 0)
+				{
+					playChime();
+				}
+			}
+		}
+		reset();
 	}
 
-	@ConfigItem(keyName = "enabledSections", name = "Overlay sections", description = "Only the ticked sections darken the screen", section = overlaySection, position = 1)
-	default Set<Section> enabledSections()
+	/** Ticks left until we should stop darkening, or -1 if the overlay should be hidden. */
+	int ticksRemaining()
 	{
-		return EnumSet.allOf(Section.class);
+		if (!config.enabled() || activeSection == null || startTick < 0)
+		{
+			return -1;
+		}
+		if (!config.enabledSections().contains(activeSection))
+		{
+			return -1;
+		}
+
+		int now = client.getTickCount();
+		int left = startTick + durationTicks - now - config.leadTicks();
+		if (left <= 0)
+		{
+			return -1;
+		}
+
+		// A recent click hides the overlay; the countdown itself keeps running.
+		if (lastClickTick >= 0 && now - lastClickTick < idleTicks())
+		{
+			return -1;
+		}
+		return left;
 	}
 
-	@Alpha
-	@ConfigItem(keyName = "overlayColor", name = "Overlay colour", description = "Colour and opacity of the overlay", section = overlaySection, position = 2)
-	default Color overlayColor()
+	private int idleTicks()
 	{
-		return new Color(0, 0, 0, 180);
+		return (int) Math.ceil(config.reshowAfterSeconds() / 0.6);
 	}
 
-	@ConfigItem(keyName = "showTimer", name = "Show countdown", description = "Show the time remaining on the overlay", section = overlaySection, position = 3)
-	default boolean showTimer()
+	private void reset()
 	{
-		return true;
+		activeSection = null;
+		startTick = -1;
+		durationTicks = -1;
+		lastClickTick = -1;
 	}
 
-	@ConfigItem(keyName = "showSectionName", name = "Show section name", description = "Show which section is running above the countdown", section = overlaySection, position = 4)
-	default boolean showSectionName()
+	// ---- clicks and menu -------------------------------------------------------------------
+
+	@Subscribe
+	public void onMenuOptionClicked(MenuOptionClicked event)
 	{
-		return true;
+		MenuAction action = event.getMenuAction();
+
+		// Only clicks in the game world hide the overlay. Switching tabs or using
+		// inventory items doesn't.
+		if (isWorldClick(action))
+		{
+			lastClickTick = client.getTickCount();
+		}
+
+		if (config.debugLog() && isObjectAction(action))
+		{
+			chat("id=" + event.getId() + " target=" + event.getMenuTarget() + " option=" + event.getMenuOption());
+		}
 	}
 
-	@ConfigItem(keyName = "showProgressBar", name = "Show progress bar", description = "Show a bar that empties as the section runs out", section = overlaySection, position = 5)
-	default boolean showProgressBar()
+	@Subscribe
+	public void onMenuEntryAdded(MenuEntryAdded event)
 	{
-		return true;
+		if (event.getType() != MenuAction.GAME_OBJECT_FIRST_OPTION.getId())
+		{
+			return;
+		}
+
+		MenuEntry entry = event.getMenuEntry();
+		int id = entry.getIdentifier();
+
+		if (id == CourseData.FINAL_JUMP_ID)
+		{
+			// final jump goes to the bottom of the menu until the chest has been opened
+			if (config.requireChest() && !chestOpened())
+			{
+				entry.setDeprioritized(true);
+			}
+		}
+		else if (id == CourseData.STEPPING_STONE_CLICK_ID)
+		{
+			if (config.blockManualStones())
+			{
+				entry.setDeprioritized(true);
+				return;
+			}
+			if (!config.preventUnsafeStones())
+			{
+				return;
+			}
+
+			WorldView worldView = client.getWorldView(entry.getWorldViewId());
+			if (worldView == null)
+			{
+				return;
+			}
+			WorldPoint point = WorldPoint.fromScene(worldView, event.getActionParam0(), event.getActionParam1(), worldView.getPlane());
+			if (!safeStones.getOrDefault(point, true))
+			{
+				entry.setDeprioritized(true);
+			}
+		}
 	}
 
-	@ConfigItem(keyName = "textPosition", name = "Text position", description = "Where the countdown is drawn on the screen", section = overlaySection, position = 6)
-	default TextPosition textPosition()
+	private static boolean isObjectAction(MenuAction action)
 	{
-		return TextPosition.CENTER;
+		return action == MenuAction.GAME_OBJECT_FIRST_OPTION
+			|| action == MenuAction.GAME_OBJECT_SECOND_OPTION
+			|| action == MenuAction.GAME_OBJECT_THIRD_OPTION
+			|| action == MenuAction.GAME_OBJECT_FOURTH_OPTION
+			|| action == MenuAction.GAME_OBJECT_FIFTH_OPTION;
 	}
 
-	@Range(min = 0, max = 150)
-	@ConfigItem(keyName = "textSize", name = "Text size", description = "Size of the countdown text. 0 = scale automatically with the window", section = overlaySection, position = 7)
-	default int textSize()
+	private static boolean isWorldClick(MenuAction action)
 	{
-		return 0;
+		switch (action)
+		{
+			case WALK:
+			case GAME_OBJECT_FIRST_OPTION:
+			case GAME_OBJECT_SECOND_OPTION:
+			case GAME_OBJECT_THIRD_OPTION:
+			case GAME_OBJECT_FOURTH_OPTION:
+			case GAME_OBJECT_FIFTH_OPTION:
+			case NPC_FIRST_OPTION:
+			case NPC_SECOND_OPTION:
+			case NPC_THIRD_OPTION:
+			case NPC_FOURTH_OPTION:
+			case NPC_FIFTH_OPTION:
+			case GROUND_ITEM_FIRST_OPTION:
+			case GROUND_ITEM_SECOND_OPTION:
+			case GROUND_ITEM_THIRD_OPTION:
+			case GROUND_ITEM_FOURTH_OPTION:
+			case GROUND_ITEM_FIFTH_OPTION:
+				return true;
+			default:
+				return false;
+		}
 	}
 
-	@ConfigItem(keyName = "textColor", name = "Text colour", description = "Colour of the countdown, section name and progress bar", section = overlaySection, position = 8)
-	default Color textColor()
+	// ---- stepping stone safety -------------------------------------------------------------
+
+	@Subscribe
+	public void onGameTick(GameTick event)
 	{
-		return Color.WHITE;
+		if (client.getGameState() == GameState.LOGGED_IN && client.getLocalPlayer() != null)
+		{
+			boolean inside = insidePrison();
+			if (wasInside && !inside)
+			{
+				resetXpSession(); // left the course: the XP session ends
+			}
+			wasInside = inside;
+		}
+
+		if (stoneObjects.isEmpty())
+		{
+			return;
+		}
+
+		for (TileObject stone : stoneObjects)
+		{
+			ObjectComposition composition = client.getObjectDefinition(stone.getId());
+			if (composition == null)
+			{
+				continue;
+			}
+
+			boolean safe;
+			if (composition.getImpostorIds() == null)
+			{
+				safe = composition.getId() == CourseData.SAFE_STONE_ID;
+			}
+			else
+			{
+				ObjectComposition impostor = composition.getImpostor();
+				safe = impostor != null && impostor.getId() == CourseData.SAFE_STONE_ID;
+			}
+			safeStones.put(stone.getWorldLocation(), safe);
+		}
 	}
 
-	@Range(min = 0, max = 1500)
-	@ConfigItem(keyName = "fadeMs", name = "Fade time (ms)", description = "How long the overlay takes to fade in and out. 0 = switch instantly", section = overlaySection, position = 9)
-	default int fadeMs()
+	// ---- object tracking -------------------------------------------------------------------
+
+	@Subscribe
+	public void onGameObjectSpawned(GameObjectSpawned e)
 	{
-		return 250;
+		track(e.getGameObject());
 	}
 
-	@Range(min = 0, max = 10)
-	@ConfigItem(keyName = "leadTicks", name = "Lift early (ticks)", description = "Remove the overlay this many ticks before the section ends so you can see the next obstacle", section = overlaySection, position = 10)
-	default int leadTicks()
+	@Subscribe
+	public void onGameObjectDespawned(GameObjectDespawned e)
 	{
-		return 3;
+		untrack(e.getGameObject());
 	}
 
-	@Range(min = 0, max = 10)
-	@ConfigItem(keyName = "reshowAfterSeconds", name = "Re-show after idle (s)", description = "A click in the game world hides the overlay. It comes back after this many seconds without clicking. 0 = never hide", section = overlaySection, position = 11)
-	default int reshowAfterSeconds()
+	@Subscribe
+	public void onWallObjectSpawned(WallObjectSpawned e)
 	{
-		return 2;
+		track(e.getWallObject());
 	}
 
-	@ConfigItem(keyName = "showLapTracker", name = "Show lap tracker", description = "Show a small panel with laps, lap times, Agility XP and sunken treasure while you are on the course", section = overlaySection, position = 12)
-	default boolean showLapTracker()
+	@Subscribe
+	public void onWallObjectDespawned(WallObjectDespawned e)
 	{
-		return true;
+		untrack(e.getWallObject());
 	}
 
-	@ConfigItem(keyName = "resetStats", name = "Reset tracker", description = "Tick this box to reset the lap tracker. It un-ticks itself", section = overlaySection, position = 13)
-	default boolean resetStats()
+	@Subscribe
+	public void onGroundObjectSpawned(GroundObjectSpawned e)
 	{
-		return false;
+		track(e.getGroundObject());
 	}
 
-	// ---- Highlights & safety ---------------------------------------------------------------
-
-	@ConfigSection(name = "Highlights & safety", description = "Obstacle, stepping stone and chest highlights, and click protection", position = 1)
-	String courseSection = "courseSection";
-
-	@ConfigItem(keyName = "highlightObstacles", name = "Highlight manual obstacles", description = "Tint the obstacles you click by hand (pillars, boats, etc.)", section = courseSection, position = 0)
-	default boolean highlightObstacles()
+	@Subscribe
+	public void onGroundObjectDespawned(GroundObjectDespawned e)
 	{
-		return true;
+		untrack(e.getGroundObject());
 	}
 
-	@Alpha
-	@ConfigItem(keyName = "highlightColor", name = "Obstacle colour", description = "Colour used for the manual-click obstacles", section = courseSection, position = 1)
-	default Color highlightColor()
+	@Subscribe
+	public void onDecorativeObjectSpawned(DecorativeObjectSpawned e)
 	{
-		return new Color(160, 32, 240, 70);
+		track(e.getDecorativeObject());
 	}
 
-	@ConfigItem(keyName = "highlightSafeStones", name = "Highlight safe stones", description = "Tint the stepping stones that are safe to jump on", section = courseSection, position = 2)
-	default boolean highlightSafeStones()
+	@Subscribe
+	public void onDecorativeObjectDespawned(DecorativeObjectDespawned e)
 	{
-		return true;
+		untrack(e.getDecorativeObject());
 	}
 
-	@Alpha
-	@ConfigItem(keyName = "safeStoneColor", name = "Safe stone colour", description = "Colour used for safe stepping stones", section = courseSection, position = 3)
-	default Color safeStoneColor()
+	private void track(TileObject object)
 	{
-		return new Color(0, 255, 0, 70);
+		if (object == null)
+		{
+			return;
+		}
+
+		int id = object.getId();
+		if (CourseData.HIGHLIGHT_IDS.contains(id))
+		{
+			obstacles.add(object);
+		}
+		else if (id == CourseData.CHEST_ID)
+		{
+			chests.add(object);
+		}
+		else if (id == CourseData.STEPPING_STONE_CLICK_ID)
+		{
+			stoneClickboxes.add(object);
+		}
+		else if (id >= CourseData.FIRST_STONE_ID && id <= CourseData.LAST_STONE_ID)
+		{
+			stoneObjects.add(object);
+		}
 	}
 
-	@ConfigItem(keyName = "highlightChest", name = "Highlight chest", description = "Tint the reward chest until it has been opened", section = courseSection, position = 4)
-	default boolean highlightChest()
+	private void untrack(TileObject object)
 	{
-		return true;
+		if (object == null)
+		{
+			return;
+		}
+
+		obstacles.remove(object);
+		chests.remove(object);
+		stoneClickboxes.remove(object);
+		if (stoneObjects.remove(object))
+		{
+			safeStones.remove(object.getWorldLocation());
+		}
 	}
 
-	@Alpha
-	@ConfigItem(keyName = "chestColor", name = "Chest colour", description = "Colour used for the reward chest", section = courseSection, position = 5)
-	default Color chestColor()
+	private void clearObjects()
 	{
-		return new Color(255, 200, 0, 70);
+		obstacles.clear();
+		chests.clear();
+		stoneObjects.clear();
+		stoneClickboxes.clear();
+		safeStones.clear();
 	}
 
-	@ConfigItem(keyName = "preventUnsafeStones", name = "Prevent unsafe jumps", description = "Push the Jump option on unsafe stepping stones to the bottom of the menu, so a normal left-click doesn't pick it. Right-click still shows it", section = courseSection, position = 6)
-	default boolean preventUnsafeStones()
+	// ---- lap tracker -----------------------------------------------------------------------
+
+	@Subscribe
+	public void onChatMessage(ChatMessage event)
 	{
-		return true;
+		if (event.getType() != ChatMessageType.GAMEMESSAGE || !insidePrison())
+		{
+			return;
+		}
+
+		String message = Text.removeTags(event.getMessage());
+		if (message.contains("lap count is"))
+		{
+			laps++;
+			startSessionIfNeeded();
+		}
+		else if (message.startsWith("Lap duration"))
+		{
+			parseLapDuration(message);
+		}
 	}
 
-	@ConfigItem(keyName = "requireChest", name = "Prevent exit without loot", description = "Push the final jump to the bottom of the menu until the chest has been opened. Turn this off if you have no lockpick or don't want the chest", section = courseSection, position = 7)
-	default boolean requireChest()
+	private void parseLapDuration(String message)
 	{
-		return true;
+		Matcher matcher = LAP_TIME.matcher(message);
+		if (!matcher.find())
+		{
+			if (config.debugLog())
+			{
+				chat("couldn't read a lap time from: " + message);
+			}
+			return;
+		}
+
+		double seconds = Integer.parseInt(matcher.group(1)) * 60 + Integer.parseInt(matcher.group(2));
+		if (matcher.group(3) != null)
+		{
+			seconds += Double.parseDouble("0." + matcher.group(3));
+		}
+
+		lastLapSeconds = seconds;
+		if (bestLapSeconds < 0 || seconds < bestLapSeconds)
+		{
+			bestLapSeconds = seconds;
+		}
 	}
 
-	@ConfigItem(keyName = "blockManualStones", name = "Disable non-AFK stone hopping", description = "Push the Jump option on every manually-clicked stepping stone to the bottom of the menu, so you only use the AFK route. Right-click still shows it", section = courseSection, position = 8)
-	default boolean blockManualStones()
+	@Subscribe
+	public void onStatChanged(StatChanged event)
 	{
-		return false;
+		if (event.getSkill() != Skill.AGILITY)
+		{
+			return;
+		}
+
+		int xp = event.getXp();
+		if (lastAgilityXp >= 0 && insidePrison())
+		{
+			int delta = xp - lastAgilityXp;
+			if (delta > 0)
+			{
+				agilityXpGained += delta;
+				if (xpStartMs < 0)
+				{
+					xpStartMs = System.currentTimeMillis();
+				}
+			}
+		}
+		lastAgilityXp = xp;
 	}
 
-	// ---- Notifications ---------------------------------------------------------------------
-
-	@ConfigSection(name = "Notifications", description = "Get told when an AFK section is over", position = 2)
-	String notificationsSection = "notificationsSection";
-
-	@ConfigItem(keyName = "playSound", name = "Soft chime", description = "Play a short, soft chime when an AFK section finishes", section = notificationsSection, position = 0)
-	default boolean playSound()
+	@Subscribe
+	public void onItemContainerChanged(ItemContainerChanged event)
 	{
-		return true;
+		if (event.getContainerId() != INVENTORY_CONTAINER_ID)
+		{
+			return;
+		}
+
+		int count = 0;
+		for (Item item : event.getItemContainer().getItems())
+		{
+			if (item.getId() > 0 && "Sunken treasure".equals(itemManager.getItemComposition(item.getId()).getName()))
+			{
+				count += item.getQuantity();
+			}
+		}
+
+		// only count treasure picked up on the course, not bank withdrawals
+		if (lastTreasureCount >= 0 && count > lastTreasureCount && insidePrison())
+		{
+			treasureGained += count - lastTreasureCount;
+			startSessionIfNeeded();
+		}
+		lastTreasureCount = count;
 	}
 
-	@Range(min = 0, max = 100)
-	@ConfigItem(keyName = "soundVolume", name = "Chime volume", description = "Volume of the chime", section = notificationsSection, position = 1)
-	default int soundVolume()
+	private void startSessionIfNeeded()
 	{
-		return 40;
+		if (sessionStartMs < 0)
+		{
+			sessionStartMs = System.currentTimeMillis();
+		}
 	}
 
-	@ConfigItem(keyName = "sectionEndNotification", name = "RuneLite notification", description = "Also send a normal RuneLite notification when an AFK section finishes", section = notificationsSection, position = 2)
-	default Notification sectionEndNotification()
+	private void resetStats()
 	{
-		return Notification.OFF;
+		laps = 0;
+		lastLapSeconds = -1;
+		bestLapSeconds = -1;
+		treasureGained = 0;
+		sessionStartMs = -1;
+		resetXpSession();
 	}
 
-	// ---- Debug -----------------------------------------------------------------------------
-
-	@ConfigSection(name = "Debug", description = "Debug", position = 3, closedByDefault = true)
-	String debugSection = "debugSection";
-
-	@ConfigItem(keyName = "debugLog", name = "Log obstacle clicks", description = "Print object ids, AFK section starts and unrecognised start tiles to the chat", section = debugSection, position = 0)
-	default boolean debugLog()
+	private void resetXpSession()
 	{
-		return false;
+		agilityXpGained = 0;
+		xpStartMs = -1;
+		xpPerHour = -1;
+		ratesUpdatedMs = 0;
+	}
+
+	boolean hasStats()
+	{
+		return laps > 0 || agilityXpGained > 0 || treasureGained > 0;
+	}
+
+	int getLaps()
+	{
+		return laps;
+	}
+
+	double getLastLapSeconds()
+	{
+		return lastLapSeconds;
+	}
+
+	double getBestLapSeconds()
+	{
+		return bestLapSeconds;
+	}
+
+	int getTreasureGained()
+	{
+		return treasureGained;
+	}
+
+	long getAgilityXpGained()
+	{
+		return agilityXpGained;
+	}
+
+	long getAgilityXpPerHour()
+	{
+		refreshRatesIfStale();
+		return xpPerHour;
+	}
+
+	long getTreasurePerHour()
+	{
+		refreshRatesIfStale();
+		return treasurePerHour;
+	}
+
+	private void refreshRatesIfStale()
+	{
+		long now = System.currentTimeMillis();
+		if (now - ratesUpdatedMs < RATE_REFRESH_MS)
+		{
+			return;
+		}
+		ratesUpdatedMs = now;
+		xpPerHour = rate(agilityXpGained, xpStartMs, now);
+		treasurePerHour = rate(treasureGained, sessionStartMs, now);
+	}
+
+	/** Amount per hour, or -1 until a minute has passed (rates are meaningless before). */
+	private static long rate(long amount, long startMs, long now)
+	{
+		if (startMs < 0 || now - startMs < 60_000)
+		{
+			return -1;
+		}
+		return Math.round(amount / ((now - startMs) / 3_600_000.0));
+	}
+
+	// ---- chime -----------------------------------------------------------------------------
+
+	private void playChime()
+	{
+		// RuneLite's AudioPlayer takes the gain in decibels
+		final float gain = (float) (20.0 * Math.log10(config.soundVolume() / 100.0));
+		executor.submit(() ->
+		{
+			try
+			{
+				audioPlayer.play(RaeunAfkPlugin.class, "chime.wav", gain);
+			}
+			catch (Exception ignored)
+			{
+				// no audio device or unsupported format: the chime is optional
+			}
+		});
+	}
+
+	// ----------------------------------------------------------------------------------------
+
+	private void chat(String message)
+	{
+		client.addChatMessage(ChatMessageType.GAMEMESSAGE, "", "[RaeunAFK] " + message, null);
 	}
 }
