@@ -1,21 +1,17 @@
 package com.raeunafk;
 
-import com.google.inject.Provides;
-import java.io.BufferedInputStream;
-import java.io.InputStream;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Matcher;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+
 import javax.inject.Inject;
-import javax.sound.sampled.AudioInputStream;
-import javax.sound.sampled.AudioSystem;
-import javax.sound.sampled.Clip;
-import javax.sound.sampled.FloatControl;
-import javax.sound.sampled.LineEvent;
+
+import com.google.inject.Provides;
+
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
@@ -46,6 +42,7 @@ import net.runelite.api.events.WallObjectDespawned;
 import net.runelite.api.events.WallObjectSpawned;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.client.Notifier;
+import net.runelite.client.audio.AudioPlayer;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
@@ -88,6 +85,9 @@ public class RaeunAfkPlugin extends Plugin
 
 	@Inject
 	private ScheduledExecutorService executor;
+
+	@Inject
+	private AudioPlayer audioPlayer;
 
 	@Inject
 	private RaeunAfkOverlay overlay;
@@ -804,34 +804,13 @@ public class RaeunAfkPlugin extends Plugin
 
 	private void playChime()
 	{
-		final int volume = config.soundVolume();
+		// RuneLite's AudioPlayer takes the gain in decibels
+		final float gain = (float) (20.0 * Math.log10(config.soundVolume() / 100.0));
 		executor.submit(() ->
 		{
-			try (InputStream in = RaeunAfkPlugin.class.getResourceAsStream("chime.wav"))
+			try
 			{
-				if (in == null)
-				{
-					return;
-				}
-				try (AudioInputStream audio = AudioSystem.getAudioInputStream(new BufferedInputStream(in)))
-				{
-					Clip clip = AudioSystem.getClip();
-					clip.open(audio);
-					if (clip.isControlSupported(FloatControl.Type.MASTER_GAIN))
-					{
-						FloatControl gain = (FloatControl) clip.getControl(FloatControl.Type.MASTER_GAIN);
-						float db = (float) (20.0 * Math.log10(volume / 100.0));
-						gain.setValue(Math.max(gain.getMinimum(), Math.min(gain.getMaximum(), db)));
-					}
-					clip.addLineListener(event ->
-					{
-						if (event.getType() == LineEvent.Type.STOP)
-						{
-							clip.close();
-						}
-					});
-					clip.start();
-				}
+				audioPlayer.play(RaeunAfkPlugin.class, "chime.wav", gain);
 			}
 			catch (Exception ignored)
 			{
