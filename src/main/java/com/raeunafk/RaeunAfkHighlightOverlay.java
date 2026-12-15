@@ -51,11 +51,11 @@ public class RaeunAfkHighlightOverlay extends Overlay
 		if (config.highlightSafeStones())
 		{
 			Color color = config.safeStoneColor();
-			for (TileObject clickbox : plugin.getStoneClickboxes())
+			for (TileObject stone : plugin.getStones())
 			{
-				if (plugin.isSafeStone(clickbox.getWorldLocation()))
+				if (plugin.isSafeStone(stone.getId()))
 				{
-					draw(g, clickbox, color);
+					draw(g, stone, color);
 				}
 			}
 		}
