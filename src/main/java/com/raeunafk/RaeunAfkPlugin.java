@@ -22,8 +22,8 @@ import net.runelite.api.ObjectComposition;
 import net.runelite.api.Player;
 import net.runelite.api.Skill;
 import net.runelite.api.TileObject;
-import net.runelite.api.WorldView;
 import net.runelite.api.coords.WorldPoint;
+import net.runelite.api.events.AnimationChanged;
 import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.DecorativeObjectDespawned;
 import net.runelite.api.events.DecorativeObjectSpawned;
@@ -40,6 +40,7 @@ import net.runelite.api.events.StatChanged;
 import net.runelite.api.events.VarbitChanged;
 import net.runelite.api.events.WallObjectDespawned;
 import net.runelite.api.events.WallObjectSpawned;
+import net.runelite.api.gameval.AnimationID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.client.Notifier;
 import net.runelite.client.audio.AudioPlayer;
@@ -61,6 +62,9 @@ public class RaeunAfkPlugin extends Plugin
 {
 	/** Container id of the player's inventory. */
 	private static final int INVENTORY_CONTAINER_ID = 93;
+
+	/** A jump to the next stone takes five ticks, so after this many the character has stopped. */
+	private static final int MAX_STONE_TICKS = 8;
 
 	/** Reads a lap time like "1:55.20" out of the "Lap duration" game message. */
 	private static final Pattern LAP_TIME = Pattern.compile("(\\d+):(\\d+)(?:\\.(\\d+))?");
@@ -104,6 +108,16 @@ public class RaeunAfkPlugin extends Plugin
 	private int startTick = -1;
 	private int durationTicks = -1;
 
+	// length including the jumps that led into the section, for the progress bar
+	private int totalTicks = -1;
+
+	// The stepping stones and the ship gaps don't make the player busy, so they are followed by
+	// the player's jump and landing animations instead.
+	private AutoJump autoJump;
+	private boolean onStones;
+	private boolean wasJumping;
+	private int jumpStartTick = -1;
+
 	// tick of the last click in the game world, used to hide the overlay for a moment. -1 = none
 	private int lastClickTick = -1;
 
@@ -115,9 +129,8 @@ public class RaeunAfkPlugin extends Plugin
 
 	private final Set<TileObject> obstacles = new HashSet<>();
 	private final Set<TileObject> chests = new HashSet<>();
-	private final Set<TileObject> stoneObjects = new HashSet<>();
-	private final Set<TileObject> stoneClickboxes = new HashSet<>();
-	private final Map<WorldPoint, Boolean> safeStones = new HashMap<>();
+	private final Set<TileObject> stones = new HashSet<>();
+	private final Map<Integer, Boolean> safeStones = new HashMap<>(); // by object id
 
 	// ---- lap tracker state -----------------------------------------------------------------
 
@@ -174,14 +187,14 @@ public class RaeunAfkPlugin extends Plugin
 		return chests;
 	}
 
-	Set<TileObject> getStoneClickboxes()
+	Set<TileObject> getStones()
 	{
-		return stoneClickboxes;
+		return stones;
 	}
 
-	boolean isSafeStone(WorldPoint location)
+	boolean isSafeStone(int objectId)
 	{
-		return safeStones.getOrDefault(location, false);
+		return safeStones.getOrDefault(objectId, false);
 	}
 
 	Section getActiveSection()
@@ -192,7 +205,7 @@ public class RaeunAfkPlugin extends Plugin
 	/** Length of the visible part of the current section, in ticks. */
 	int getVisibleTotalTicks()
 	{
-		return Math.max(1, durationTicks - config.leadTicks());
+		return Math.max(1, totalTicks - leadTicks());
 	}
 
 	boolean chestOpened()
@@ -257,7 +270,13 @@ public class RaeunAfkPlugin extends Plugin
 			default:
 				break;
 		}
-		reset();
+
+		// Crossing into a new part of the map goes LOADING -> LOGGED_IN. That happens in the middle
+		// of a section, so it must not end the countdown.
+		if (state != GameState.LOADING && state != GameState.LOGGED_IN)
+		{
+			reset();
+		}
 	}
 
 	// ---- AFK countdown ---------------------------------------------------------------------
@@ -294,6 +313,10 @@ public class RaeunAfkPlugin extends Plugin
 
 		if (section == null)
 		{
+			if (autoJump != null)
+			{
+				reset(); // went somewhere else than the section we were counting down to
+			}
 			if (config.debugLog() && location != null)
 			{
 				chat("busy started at x=" + location.getX() + " y=" + location.getY() + " (not an AFK start tile)");
@@ -301,15 +324,148 @@ public class RaeunAfkPlugin extends Plugin
 			return;
 		}
 
+		// when the ship gaps led here, keep their length so the progress bar doesn't jump back
+		boolean chained = autoJump != null && activeSection == section;
+		startCountdown(section, section.getTicks(), chained ? totalTicks : section.getTicks());
+		autoJump = null;
+		onStones = onStones && section == Section.STEPPING_STONES;
+		lastClickTick = -1; // a fresh section always shows the overlay straight away
+	}
+
+	/**
+	 * Follows the parts of the course where the player isn't busy: the stepping stones, the
+	 * start platform and the ship gaps. Each landing puts the countdown right again, so it stays correct
+	 * when some of the jumps are sped up by clicking. (Approach from Hampo's plugin.)
+	 */
+	@Subscribe
+	public void onAnimationChanged(AnimationChanged event)
+	{
+		Player player = client.getLocalPlayer();
+		if (player == null || player != event.getActor() || !insidePrison())
+		{
+			return;
+		}
+
+		int animation = player.getAnimation();
+		switch (animation)
+		{
+			case AnimationID.HUMAN_YAMA_SHORTJUMP02:
+				if (onStones)
+				{
+					jumpStartTick = client.getTickCount();
+				}
+				break;
+			case AnimationID.POR_JUMP_TO_SIDEWALL:
+				break;
+			case AnimationID.POR_HUMAN_LAND_150:
+				if (wasJumping)
+				{
+					landedOnStone(player.getWorldLocation());
+				}
+				break;
+			case AnimationID.POR_HUMAN_LAND_120:
+				if (wasJumping)
+				{
+					landedOnShip(player.getWorldLocation());
+				}
+				break;
+			case -1:
+				if (wasJumping && onStones)
+				{
+					completeSection(); // jumped off the last stone
+				}
+				jumpStartTick = -1;
+				break;
+			default:
+				if (autoJump != null)
+				{
+					reset();
+				}
+				break;
+		}
+
+		wasJumping = animation == AnimationID.HUMAN_YAMA_SHORTJUMP02;
+	}
+
+	// These leave lastClickTick alone: the click that started the jump may be the first of many
+	// when the jumps are done by hand, so the overlay waits for the usual idle time.
+
+	private void landedOnStone(WorldPoint location)
+	{
+		int ticks = Section.stoneTicksRemaining(location);
+		if (ticks < 0)
+		{
+			if (onStones)
+			{
+				reset();
+			}
+			return;
+		}
+
+		startCountdown(Section.STEPPING_STONES, ticks, Section.STEPPING_STONES.getTicks());
+		autoJump = null;
+		onStones = true;
+		jumpStartTick = -1;
+	}
+
+	private void landedOnShip(WorldPoint location)
+	{
+		AutoJump jump = AutoJump.byLandingPoint(location);
+		if (jump == null)
+		{
+			if (autoJump != null)
+			{
+				reset();
+			}
+			if (config.debugLog() && location != null)
+			{
+				chat("landed at x=" + location.getX() + " y=" + location.getY() + " (not an AFK jump)");
+			}
+			return;
+		}
+
+		startCountdown(jump.getSection(), jump.getTicksRemaining(), jump.getTotalTicks());
+		autoJump = jump;
+		onStones = false;
+		jumpStartTick = -1;
+	}
+
+	/** Stops the countdown when the character isn't carrying on by itself after all. */
+	private void checkStillJumping()
+	{
+		int now = client.getTickCount();
+		Player player = client.getLocalPlayer();
+		WorldPoint location = player == null ? null : player.getWorldLocation();
+
+		if (onStones)
+		{
+			boolean missedLanding = jumpStartTick >= 0 && now - jumpStartTick > 2;
+			if (missedLanding || now - startTick > MAX_STONE_TICKS || !Section.isOnStoneRow(location))
+			{
+				reset();
+			}
+		}
+
+		if (autoJump != null)
+		{
+			if (now - startTick > autoJump.getMaxStepTicks() || !autoJump.isOnPath(location))
+			{
+				reset();
+			}
+		}
+	}
+
+	private void startCountdown(Section section, int ticks, int total)
+	{
 		activeSection = section;
 		startTick = client.getTickCount();
-		durationTicks = section.getTicks();
-		lastClickTick = -1; // a fresh section always shows the overlay straight away
+		durationTicks = ticks;
+		totalTicks = total;
 		startSessionIfNeeded();
 
 		if (config.debugLog())
 		{
-			chat(section.getDisplayName() + " started: " + section.getTicks() + " ticks");
+			chat(section.getDisplayName() + " started: " + ticks + " ticks");
 		}
 	}
 
@@ -318,15 +474,26 @@ public class RaeunAfkPlugin extends Plugin
 		if (activeSection != null)
 		{
 			int elapsed = client.getTickCount() - startTick;
+			if (config.debugLog())
+			{
+				chat(activeSection.getDisplayName() + " ended after " + elapsed + " ticks, expected " + durationTicks);
+			}
 			// only a section that ran to the end counts, not one cut short by a click
 			if (elapsed >= durationTicks - 2)
 			{
-				notifier.notify(config.sectionEndNotification(), activeSection.getDisplayName() + " complete");
-				if (config.playSound() && config.soundVolume() > 0)
-				{
-					playChime();
-				}
+				completeSection();
+				return;
 			}
+		}
+		reset();
+	}
+
+	private void completeSection()
+	{
+		notifier.notify(config.sectionEndNotification(), activeSection.getDisplayName() + " complete");
+		if (config.playSound() && config.soundVolume() > 0)
+		{
+			playChime();
 		}
 		reset();
 	}
@@ -344,7 +511,9 @@ public class RaeunAfkPlugin extends Plugin
 		}
 
 		int now = client.getTickCount();
-		int left = startTick + durationTicks - now - config.leadTicks();
+		// RuneLite raises the tick count right after the tick's events, so one tick after a section
+		// starts the count is already one ahead of the ticks that have really passed
+		int left = startTick + durationTicks + 1 - now - leadTicks();
 		if (left <= 0)
 		{
 			return -1;
@@ -358,6 +527,11 @@ public class RaeunAfkPlugin extends Plugin
 		return left;
 	}
 
+	private int leadTicks()
+	{
+		return activeSection == null ? config.leadTicks() : activeSection.getLeadTicks(config.leadTicks());
+	}
+
 	private int idleTicks()
 	{
 		return (int) Math.ceil(config.reshowAfterSeconds() / 0.6);
@@ -368,7 +542,11 @@ public class RaeunAfkPlugin extends Plugin
 		activeSection = null;
 		startTick = -1;
 		durationTicks = -1;
+		totalTicks = -1;
 		lastClickTick = -1;
+		autoJump = null;
+		onStones = false;
+		jumpStartTick = -1;
 	}
 
 	// ---- clicks and menu -------------------------------------------------------------------
@@ -410,25 +588,10 @@ public class RaeunAfkPlugin extends Plugin
 				entry.setDeprioritized(true);
 			}
 		}
-		else if (id == CourseData.STEPPING_STONE_CLICK_ID)
+		else if (CourseData.isSteppingStone(id))
 		{
-			if (config.blockManualStones())
-			{
-				entry.setDeprioritized(true);
-				return;
-			}
-			if (!config.preventUnsafeStones())
-			{
-				return;
-			}
-
-			WorldView worldView = client.getWorldView(entry.getWorldViewId());
-			if (worldView == null)
-			{
-				return;
-			}
-			WorldPoint point = WorldPoint.fromScene(worldView, event.getActionParam0(), event.getActionParam1(), worldView.getPlane());
-			if (!safeStones.getOrDefault(point, true))
+			boolean unsafe = !safeStones.getOrDefault(id, true);
+			if (config.blockManualStones() || (config.preventUnsafeStones() && unsafe))
 			{
 				entry.setDeprioritized(true);
 			}
@@ -485,12 +648,9 @@ public class RaeunAfkPlugin extends Plugin
 			wasInside = inside;
 		}
 
-		if (stoneObjects.isEmpty())
-		{
-			return;
-		}
+		checkStillJumping();
 
-		for (TileObject stone : stoneObjects)
+		for (TileObject stone : stones)
 		{
 			ObjectComposition composition = client.getObjectDefinition(stone.getId());
 			if (composition == null)
@@ -508,7 +668,7 @@ public class RaeunAfkPlugin extends Plugin
 				ObjectComposition impostor = composition.getImpostor();
 				safe = impostor != null && impostor.getId() == CourseData.SAFE_STONE_ID;
 			}
-			safeStones.put(stone.getWorldLocation(), safe);
+			safeStones.put(stone.getId(), safe);
 		}
 	}
 
@@ -578,13 +738,9 @@ public class RaeunAfkPlugin extends Plugin
 		{
 			chests.add(object);
 		}
-		else if (id == CourseData.STEPPING_STONE_CLICK_ID)
+		else if (CourseData.isSteppingStone(id))
 		{
-			stoneClickboxes.add(object);
-		}
-		else if (id >= CourseData.FIRST_STONE_ID && id <= CourseData.LAST_STONE_ID)
-		{
-			stoneObjects.add(object);
+			stones.add(object);
 		}
 	}
 
@@ -597,10 +753,9 @@ public class RaeunAfkPlugin extends Plugin
 
 		obstacles.remove(object);
 		chests.remove(object);
-		stoneClickboxes.remove(object);
-		if (stoneObjects.remove(object))
+		if (stones.remove(object))
 		{
-			safeStones.remove(object.getWorldLocation());
+			safeStones.remove(object.getId());
 		}
 	}
 
@@ -608,8 +763,7 @@ public class RaeunAfkPlugin extends Plugin
 	{
 		obstacles.clear();
 		chests.clear();
-		stoneObjects.clear();
-		stoneClickboxes.clear();
+		stones.clear();
 		safeStones.clear();
 	}
 

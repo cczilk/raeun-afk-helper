@@ -106,7 +106,7 @@ public interface RaeunAfkConfig extends Config
 	}
 
 	@Range(min = 0, max = 10)
-	@ConfigItem(keyName = "leadTicks", name = "Lift early (ticks)", description = "Remove the overlay this many ticks before the section ends so you can see the next obstacle", section = overlaySection, position = 10)
+	@ConfigItem(keyName = "leadTicks", name = "Lift early (ticks)", description = "Remove the overlay this many ticks before the section ends so you can see the next obstacle. The first shipwreck, Wall 1 and Wall 3 lift one tick later than this", section = overlaySection, position = 10)
 	default int leadTicks()
 	{
 		return 3;

@@ -29,9 +29,10 @@ Highlights & safety, Notifications and Debug.
 
 ## Credits
 
-The AFK tick counts, section start tiles, object ids and the stepping-stone safety check come from
-the open-source [Prison of Raeun AFK](https://github.com/Hampo/prison-of-raeun-afk) plugin by Hampo
-(BSD-2-Clause). Thank you!
+The AFK tick counts, section start tiles, object ids, the stepping-stone safety check and the
+tracking of the jumps between the stones and shipwrecks come from the open-source
+[Prison of Raeun AFK](https://github.com/Hampo/prison-of-raeun-afk) plugin by Hampo and D4nders
+(BSD-2-Clause, see [LICENSE-prison-of-raeun-afk](LICENSE-prison-of-raeun-afk)). Thank you!
 
 ## Building
 
